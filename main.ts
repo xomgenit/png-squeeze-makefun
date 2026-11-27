@@ -301,48 +301,60 @@ function signedSum(row: Uint8Array): number {
 const BRUTE_CTX = 32768;
 const BRUTE_LEVEL = 4;
 
-type FilterChoice = number | 'minsum' | 'pairs' | 'brute';
-
-function filteredData(samples: Uint8Array, w: number, h: number, bpp: number, choice: FilterChoice): Uint8Array {
+// Build every candidate filtered dataset for one form in a single row pass:
+// the 5 fixed-filter datasets plus the two per-row heuristic picks. The fixed
+// datasets double as the brute-force trial rows, so filters are computed once.
+function buildCandidates(samples: Uint8Array, w: number, h: number, bpp: number): { fixed: Uint8Array[]; minsum: Uint8Array; pairs: Uint8Array } {
   const stride = w * bpp;
-  const raw = new Uint8Array(h * (stride + 1));
-  const trial: Uint8Array[] = [];
-  for (let t = 0; t < 5; t++) { const r = new Uint8Array(stride + 1); r[0] = t; trial.push(r); }
+  const fixed: Uint8Array[] = [];
+  for (let t = 0; t < 5; t++) fixed.push(new Uint8Array(h * (stride + 1)));
+  const minsum = new Uint8Array(h * (stride + 1));
+  const pairs = new Uint8Array(h * (stride + 1));
   const seen = new Uint32Array(65536);
   let stamp = 0;
   for (let y = 0; y < h; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
-    if (typeof choice === 'number') {
-      raw[at] = choice;
-      filterRowInto(choice, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
-      continue;
+    let msBest = 0, msCost = Infinity, prBest = 0, prCost = Infinity;
+    for (let t = 0; t < 5; t++) {
+      const dst = fixed[t];
+      dst[at] = t;
+      filterRowInto(t, cur, prev, bpp, dst.subarray(at + 1, at + 1 + stride));
+      const row = dst.subarray(at + 1, at + 1 + stride);
+      const ms = signedSum(row);
+      if (ms < msCost) { msCost = ms; msBest = t; }
+      stamp++;
+      let cnt = 0;
+      for (let i = 1; i < row.length; i++) {
+        const pair = (row[i - 1] << 8) | row[i];
+        if (seen[pair] !== stamp) { seen[pair] = stamp; cnt++; }
+      }
+      if (cnt < prCost) { prCost = cnt; prBest = t; }
     }
+    minsum.set(fixed[msBest].subarray(at, at + stride + 1), at);
+    pairs.set(fixed[prBest].subarray(at, at + stride + 1), at);
+  }
+  return { fixed, minsum, pairs };
+}
+
+// Brute-force per-row filters reusing the fixed datasets as trial rows.
+function bruteFromFixed(fixed: Uint8Array[], w: number, h: number, bpp: number): Uint8Array {
+  const stride = w * bpp;
+  const raw = new Uint8Array(h * (stride + 1));
+  for (let y = 0; y < h; y++) {
+    const at = y * (stride + 1);
     const before = raw.subarray(Math.max(0, at - BRUTE_CTX), at);
     let bestType = 0;
     let bestCost = Infinity;
     for (let t = 0; t < 5; t++) {
-      filterRowInto(t, cur, prev, bpp, trial[t].subarray(1));
-      let cost: number;
-      if (choice === 'minsum') cost = signedSum(trial[t].subarray(1));
-      else if (choice === 'pairs') {
-        stamp++;
-        let cnt = 0;
-        const row = trial[t].subarray(1);
-        for (let i = 1; i < row.length; i++) {
-          const pair = (row[i - 1] << 8) | row[i];
-          if (seen[pair] !== stamp) { seen[pair] = stamp; cnt++; }
-        }
-        cost = cnt;
-      } else {
-        cost = deflateSync(trial[t], before.length === 0
-          ? { level: BRUTE_LEVEL, memLevel: 9 }
-          : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
-      }
+      const row = fixed[t].subarray(at, at + stride + 1);
+      const cost = deflateSync(row, before.length === 0
+        ? { level: BRUTE_LEVEL, memLevel: 9 }
+        : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
       if (cost < bestCost) { bestCost = cost; bestType = t; }
     }
-    raw.set(trial[bestType], at);
+    raw.set(fixed[bestType].subarray(at, at + stride + 1), at);
   }
   return raw;
 }
@@ -371,25 +383,22 @@ function bestFinalZlib(data: Uint8Array): Uint8Array {
   return best as Uint8Array;
 }
 
-const CHEAP_FILTERS: Record<string, FilterChoice[]> = {
-  palette: [0, 'minsum', 'pairs'],
-  channels: [0, 1, 2, 3, 4, 'minsum', 'pairs'],
-};
-
 function compress(rgba: Uint8Array, w: number, h: number): Uint8Array {
   // Phase A: cheap filters for every form, one zlib setting.
-  let best: { form: Form; data: Uint8Array; weight: number } | null = null;
+  let best: { form: Form; data: Uint8Array; weight: number; fixed: Uint8Array[] } | null = null;
   for (const form of formsOf(rgba)) {
-    const choices = form.ct === 3 ? CHEAP_FILTERS.palette : CHEAP_FILTERS.channels;
-    for (const choice of choices) {
-      const data = filteredData(form.samples, w, h, form.bpp, choice);
+    const cand = buildCandidates(form.samples, w, h, form.bpp);
+    const datasets = form.ct === 3
+      ? [cand.fixed[0], cand.minsum, cand.pairs]
+      : [...cand.fixed, cand.minsum, cand.pairs];
+    for (const data of datasets) {
       const weight = zlibOnce(data, SCREEN_Z).length + form.overhead;
-      if (best === null || weight < best.weight) best = { form, data, weight };
+      if (best === null || weight < best.weight) best = { form, data, weight, fixed: cand.fixed };
     }
   }
-  const winner = best as { form: Form; data: Uint8Array; weight: number };
+  const winner = best as { form: Form; data: Uint8Array; weight: number; fixed: Uint8Array[] };
   // Phase B: brute-force per-row filters on the winning form only.
-  const bruteData = filteredData(winner.form.samples, w, h, winner.form.bpp, 'brute');
+  const bruteData = bruteFromFixed(winner.fixed, w, h, winner.form.bpp);
   const bruteWeight = zlibOnce(bruteData, SCREEN_Z).length + winner.form.overhead;
   const finalData = bruteWeight < winner.weight ? bruteData : winner.data;
   // Phase C: final zlib variants vs optimal-parse deflate on the winning data; keep the smaller.
@@ -440,13 +449,28 @@ function findMatches(data: Uint8Array): Matches {
   const longestDist = new Uint16Array(n);
   const nearLen = new Uint16Array(n);
   const nearDist = new Uint16Array(n);
-  const HSIZE = 1 << 16;
+  const HSIZE = 1 << 17;
   const head = new Int32Array(HSIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
-  const CHAIN = n <= 1258291 ? 96 : 64;
-  const hashAt = (i: number) => (((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & (HSIZE - 1));
+  const CHAIN = n <= 1258291 ? 32 : 24;
+  const hashAt = (i: number) => (((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]) * 2654435761 >>> 15) & (HSIZE - 1);
   for (let i = 0; i + 2 < n; i++) {
     const h = hashAt(i);
+    // Inside a long match, the shifted match (len-1, same dist) is a valid
+    // lower bound; skip the chain search there (still insert the position).
+    if (i > 0 && longestLen[i - 1] > 8) {
+      const d = longestDist[i - 1];
+      let l = longestLen[i - 1] - 1;
+      const maxL = Math.min(258, n - i);
+      while (l < maxL && data[i + l] === data[i - d + l]) l++;
+      longestLen[i] = l;
+      longestDist[i] = d;
+      nearLen[i] = l;
+      nearDist[i] = d;
+      prev[i] = head[h];
+      head[h] = i;
+      continue;
+    }
     let cand = head[h];
     let bestLen = 0, bestDist = 0, nLen = 0, nDist = 0;
     const maxLen = Math.min(258, n - i);
@@ -461,7 +485,7 @@ function findMatches(data: Uint8Array): Matches {
           if (nLen === 0) { nLen = l; nDist = i - cand; }
           if (l > bestLen) {
             bestLen = l; bestDist = i - cand;
-            if (l >= maxLen || l >= 160) break;
+            if (l >= maxLen || l >= 64) break;
           }
         }
       }
@@ -477,7 +501,7 @@ function findMatches(data: Uint8Array): Matches {
 
 interface Sym { lit: number; len: number; dist: number } // dist 0 => literal `lit`
 
-const TRY_LENS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 35, 39, 43, 47, 51, 55, 59, 63, 67, 75, 83, 91, 99, 107, 115, 123, 131, 147, 163, 179, 195, 211, 227, 243, 258];
+const TRY_LENS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const TRY_SET = new Uint8Array(259);
 for (const l of TRY_LENS) TRY_SET[l] = 1;
 const LEN_SYM = new Int32Array(259);
@@ -682,6 +706,26 @@ function emitBlock(bw: BitWriter, syms: Sym[], isFinal: boolean): void {
   bw.writeHuff(litCodes.codes[256], litCodes.lens[256]);
 }
 
+// Cheap greedy+lazy parse, only to estimate symbol frequencies for the DP costs.
+function parseGreedy(data: Uint8Array, m: Matches): Sym[] {
+  const n = data.length;
+  const syms: Sym[] = [];
+  let i = 0;
+  while (i < n) {
+    const l = m.longestLen[i];
+    if (l >= 3) {
+      // Lazy: a longer match starting one byte later wins a literal first.
+      if (i + 1 < n && m.longestLen[i + 1] > l) { syms.push({ lit: data[i], len: 0, dist: 0 }); i++; continue; }
+      syms.push({ lit: 0, len: l, dist: m.longestDist[i] });
+      i += l;
+    } else {
+      syms.push({ lit: data[i], len: 0, dist: 0 });
+      i++;
+    }
+  }
+  return syms;
+}
+
 function optimalDeflate(data: Uint8Array): Uint8Array {
   const m = findMatches(data);
   // Start from fixed-Huffman bit costs.
@@ -690,8 +734,8 @@ function optimalDeflate(data: Uint8Array): Uint8Array {
   const lenCost = new Float64Array(29);
   for (let i = 0; i < 29; i++) { const s = 257 + i; lenCost[i] = s <= 279 ? 7 : 8; }
   const distCost = new Float64Array(30).fill(5);
-  let syms = parseOptimal(data, m, litCost, lenCost, distCost);
-  for (let iter = 0; iter < 3; iter++) {
+  let syms = parseGreedy(data, m);
+  for (let iter = 0; iter < 1; iter++) {
     const litFreq = new Uint32Array(288);
     const distFreq = new Uint32Array(30);
     litFreq[256] = 1;
